@@ -1,8 +1,9 @@
 name: Issue Close Question
 
 on:
+  # 降载：由每天一次改为每周一 09:00（北京）运行一次；需要时也可手动触发
   schedule:
-    - cron: "0 0 * * *"
+    - cron: "0 1 * * 1"
   workflow_dispatch:
 
 permissions:
