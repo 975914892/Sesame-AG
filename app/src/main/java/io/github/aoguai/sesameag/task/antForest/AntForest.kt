@@ -131,6 +131,7 @@ import java.util.Random
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Consumer
 import java.util.function.Supplier
 import kotlin.math.abs
@@ -141,6 +142,8 @@ import kotlin.math.min
  */
 class AntForest : ModelTask(), EnergyCollectCallback {
     private val taskCount = AtomicInteger(0)
+    // 仅绑定本轮执行报告，旧轮响应不能停止新轮或独立蹲点。
+    private val friendOperationRun = AtomicReference<Pair<TaskExecutionReport, AtomicBoolean>?>(null)
     private val forestTaskBlacklistModule = "蚂蚁森林"
     internal val plantTaskQueue = SerialTaskQueue()
     internal val forestReadQueue = SerialTaskQueue()
@@ -224,15 +227,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
 
     private var selfId: String? = null
 
-    @Volatile
-    private var rebornWeeklyCompleted: Boolean = false
-
-    @Volatile
-    private var rebornConfigSignature: String = ""
-
-    private val rebornScanFoundProtectable = AtomicBoolean(false)
     private val rebornScanLimitReached = AtomicBoolean(false)
-    private val rebornScanCheckedAnyCandidate = AtomicBoolean(false)
     private var tryCountInt: Int? = null
     private var retryIntervalInt: Int? = null
     private var collectIntervalEntity: IntervalLimit? = null
@@ -529,7 +524,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     }
 
     internal fun hasFriendRankingWorkEnabled(): Boolean {
-        return isCollectEnergyEnabled()
+        return isCollectEnergyEnabled() ||
+            (helpFriendCollectType?.value ?: HelpFriendCollectType.NONE) != HelpFriendCollectType.NONE
     }
 
     override fun getFields(): ModelFields {
@@ -539,7 +535,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 "collectEnergy",
                 "收集能量 | 开启",
                 false
-            ).withDesc("开启后处理收取自己、好友和可访问 PK 森友主页内的可见绿色能量球相关链路。").also { collectEnergy = it })
+            ).withDesc("收取自己、好友及可访问 PK 森友的绿色能量球。").also { collectEnergy = it })
         modelFields.addField(
             BooleanModelField(
                 "batchRobEnergy",
@@ -837,7 +833,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 "waterFriendEnergyFirst",
                 "浇水 | 每轮收能量前先执行",
                 false
-            ).withDesc("开启后在完整森林流程中先执行好友浇水，再收自己/好友能量；仅影响正常流程，不影响“只收能量”链路。").also {
+            ).withDesc("正常流程中先给好友浇水，再收取能量；“只收能量”时段不受影响。").also {
                 waterFriendEnergyFirst = it
             })
         modelFields.addField(
@@ -1090,82 +1086,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         EnergyWaitingManager.setEnergyCollectCallback(this)
     }
 
-    private fun computeRebornConfigSignature(): String {
-        val type = helpFriendCollectType?.value ?: HelpFriendCollectType.NONE
-        val limit = helpFriendCollectListLimit?.value ?: 0
-        val ids = helpFriendCollectList?.resolvedIds()?.sorted() ?: emptyList()
-        var hash = 1
-        for (id in ids) {
-            hash = 31 * hash + id.hashCode()
-        }
-        return "t=$type,l=$limit,s=${ids.size},h=$hash"
-    }
-
-    private fun initRebornWeeklyState() {
-        if (selfId.isNullOrEmpty()) {
-            rebornWeeklyCompleted = false
-            rebornConfigSignature = ""
-            return
-        }
-        val type = helpFriendCollectType?.value ?: HelpFriendCollectType.NONE
-        if (type == HelpFriendCollectType.NONE) {
-            rebornWeeklyCompleted = false
-            rebornConfigSignature = ""
-            return
-        }
-
-        rebornConfigSignature = computeRebornConfigSignature()
-        var state = RebornEnergyWeeklyPersistence.loadOrInit(rebornConfigSignature)
-        if (state.completed && !state.lastScanFoundProtectable && !state.lastScanLimitReached) {
-            state = RebornEnergyWeeklyPersistence.updateAfterScan(
-                configSignature = rebornConfigSignature,
-                scanAt = state.lastScanAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
-                foundProtectable = state.lastScanFoundProtectable,
-                limitReached = state.lastScanLimitReached,
-                completed = false
-            )
-            Log.forest("复活能量：已清理旧版周轮封存状态，恢复本周复活检查")
-        }
-        rebornWeeklyCompleted = state.completed
-        if (rebornWeeklyCompleted) {
-            Log.forest("⏭️ 复活能量：本周周轮已完成，跳过复活检查")
-        }
-    }
-
     private fun resetRebornScanStateForFriendRanking() {
-        rebornScanFoundProtectable.set(false)
-        rebornScanCheckedAnyCandidate.set(false)
-
         val uid = selfId
         val alreadyLimitReached = uid.isNullOrEmpty() || !Status.canProtectBubbleToday(uid)
         rebornScanLimitReached.set(alreadyLimitReached)
-    }
-
-    private fun finalizeRebornWeeklyStateAfterFriendRanking() {
-        val type = helpFriendCollectType?.value ?: HelpFriendCollectType.NONE
-        if (type == HelpFriendCollectType.NONE) return
-        if (rebornWeeklyCompleted) return
-        if (selfId.isNullOrEmpty()) return
-
-        if (rebornConfigSignature.isBlank()) {
-            rebornConfigSignature = computeRebornConfigSignature()
-        }
-
-        val scanAt = System.currentTimeMillis()
-        val foundProtectable = rebornScanFoundProtectable.get()
-        val limitReached = rebornScanLimitReached.get()
-        val checkedAnyCandidate = rebornScanCheckedAnyCandidate.get()
-        val state = RebornEnergyWeeklyPersistence.updateAfterScan(
-            configSignature = rebornConfigSignature,
-            scanAt = scanAt,
-            foundProtectable = foundProtectable,
-            limitReached = limitReached,
-            completed = false
-        )
-        rebornWeeklyCompleted = state.completed
-        if (checkedAnyCandidate && !limitReached && !foundProtectable) {
-            Log.forest("复活能量：本次未发现可复活好友，保留后续重试机会")
-        }
     }
 
     private fun markRebornLimitReachedToday() {
@@ -1178,14 +1102,14 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     private fun canTryRebornProtectNow(userId: String?): Boolean {
         val uid = selfId
         if (uid.isNullOrEmpty()) return false
-        if (rebornWeeklyCompleted) return false
         if (rebornScanLimitReached.get() || !Status.canProtectBubbleToday(uid)) return false
         if (!isIsProtected(userId)) return false
-        rebornScanCheckedAnyCandidate.set(true)
         return true
     }
 
     override suspend fun runSuspend() {
+        val friendRun = TaskExecutionReport.current()?.let { it to AtomicBoolean(false) }
+        friendOperationRun.set(friendRun)
         val runStartTime = System.currentTimeMillis()
         Log.forest("🌲🌲🌲 森林主任务开始执行 🌲🌲🌲")
         try {
@@ -1203,7 +1127,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             invalidatePropBagCache()
             forestGameCenterRecentAppRecords.set(emptyMap())
             GreenLife.resetForestMarketRound()
-            initRebornWeeklyState()
+            resetRebornScanStateForFriendRanking()
             wateringExecutedThisRound = false
             // 加载“今日统计”（按账号维度持久化），用于跨重启/多次运行累计
             selfId?.takeIf { it.isNotBlank() }?.let { uid ->
@@ -1232,6 +1156,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         } catch (t: Throwable) {
             Log.printStackTrace(TAG, "执行蚂蚁森林任务时发生错误: ", t)
         } finally {
+            friendOperationRun.compareAndSet(friendRun, null)
             // 计算总耗时
             val totalTime = System.currentTimeMillis() - runStartTime
             val timeInSeconds = totalTime / 1000
@@ -1634,6 +1559,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val friendGramMap = waterFriendGramList?.resolvedCountMap() ?: emptyMap()
 
             for (friendEntry in friendMap.entries.shuffled()) {
+                if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) break
                 // 避免切号后仍继续为旧账号执行浇水与标记
                 if (taskUid != UserMap.currentUid) {
                     Log.forest("waterFriends: 检测到切号，终止浇水流程")
@@ -2402,6 +2328,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         source: String? = null,
         fallbackFromAct: String? = null
     ): JSONObject? {
+        if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return null
         val safeUserId = FriendGuard.normalizeUserId(userId) ?: return null
         val actualFromAct = fromAct ?: "TAKE_LOOK_FRIEND"
         val allowPkRelation = actualFromAct == "PKContest" || fallbackFromAct == "PKContest"
@@ -2435,6 +2362,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             friendHomeObj = JSONObject(response)
             val resultCode = friendHomeObj.optString("resultCode")
             val resultDesc = friendHomeObj.optString("resultDesc")
+            if (resultDesc.contains("暂时无法使用蚂蚁森林")) {
+                friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                TaskExecutionReport.current()?.recordException()
+                Log.error(TAG, "查询好友主页受限，停止当前好友/PK/浇水链路: $friendHomeObj")
+                return friendHomeObj
+            }
             if (resultDesc.contains("好友信息不存在") &&
                 !fallbackFromAct.isNullOrBlank() &&
                 fallbackFromAct != actualFromAct
@@ -2541,6 +2474,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
             val serverTime = userHomeObj.optLong("now", System.currentTimeMillis())
             val isSelf = userId == UserMap.currentUid
+            if (!isSelf && (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true)) return userHomeObj
 
             // 2. 自己的能量不受缓存限制，好友的能量检查缓存避免重复处理
             if (!isSelf && !userId.isNullOrEmpty() && processedUsersCache.contains(userId)) {
@@ -2925,6 +2859,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         preCondition: JsonPredicate<JSONObject?>?
     ) = withContext(Dispatchers.Default) {
         try {
+            if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return@withContext
             Log.forest("开始处理$rankingName...")
             val tc = TimeCounter(TAG)
             var rankingObject: JSONObject? = null
@@ -2996,6 +2931,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val batches = candidateIds.shuffled().chunked(20)
             Log.forest("🌟 处理所有好友：${rankingName}共${candidateIds.size}位好友，共${batches.size}批")
             for ((index, batch) in batches.withIndex()) {
+                if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) break
                 if (!isActive) {
                     Log.forest("协程被取消，停止处理${rankingName}批次")
                     return@withContext
@@ -3067,6 +3003,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      * 逻辑：服务器自动轮询，返回空 friendId 代表无更多目标
      */
     internal fun collectEnergyByTakeLook(source: String? = null): JSONObject? {
+        if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return null
         if (!isCollectEnergyEnabled()) {
             Log.forest("收集能量开关关闭，跳过找能量接口")
             return null
@@ -3100,6 +3037,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         Log.forest("开始找能量 (服务器自动轮询)")
 
         fun requestTakeLookEndIfNeeded(): JSONObject? {
+            if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return null
             if (takeLookEndRequested) {
                 return takeLookEndPayload
             }
@@ -3134,6 +3072,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 )
                 if (combineBizResult.isNotBlank()) {
                     val combineBizObj = JSONObject(combineBizResult)
+                    if (combineBizObj.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                        friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                        TaskExecutionReport.current()?.recordException()
+                        Log.error(TAG, "找能量预曝光受限，停止当前好友/PK/浇水链路: $combineBizObj")
+                        return null
+                    }
                     val exposedFriendId = extractTakeLookExposeFriendId(combineBizObj)
                     if (!exposedFriendId.isNullOrBlank()) {
                         firstTakeLookExposedUserId = exposedFriendId
@@ -3145,6 +3089,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             }
 
             loop@ for (attempt in 1..maxAttempts) {
+                if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) break@loop
                 // A. 调用接口
                 val takeLookStartedThisRound = firstTakeLook
                 val takeLookResult = try {
@@ -3164,6 +3109,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     break@loop
                 }
 
+                if (takeLookResult.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                    friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                    TaskExecutionReport.current()?.recordException()
+                    Log.error(TAG, "找能量受限，停止当前好友/PK/浇水链路: $takeLookResult")
+                    break@loop
+                }
                 // B. 检查接口返回是否成功
                 if (!ResChecker.checkRes("$TAG 接口业务失败:", takeLookResult)) {
                     break@loop
@@ -3278,11 +3229,13 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         } catch (e: Exception) {
             Log.printStackTrace(TAG, "找能量流程异常", e)
         } finally {
-            if (takeLookSessionStarted && !takeLookEndRequested) {
-                takeLookEndPayload = requestTakeLookEndIfNeeded()
-            }
-            if (takeLookEndPayload != null) {
-                processTakeLookEndTaskList(resolvedTakeLookSource, takeLookEndPayload)
+            if (!(friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true)) {
+                if (takeLookSessionStarted && !takeLookEndRequested) {
+                    takeLookEndPayload = requestTakeLookEndIfNeeded()
+                }
+                if (takeLookEndPayload != null) {
+                    processTakeLookEndTaskList(resolvedTakeLookSource, takeLookEndPayload)
+                }
             }
             // 逻辑结束后的状态处理
             if (shouldCooldown) {
@@ -3340,27 +3293,16 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      */
     internal suspend fun collectFriendEnergyCoroutine() {
         if (!hasFriendRankingWorkEnabled()) {
-            Log.forest("收能量未开启，跳过好友主页扫描；好友礼盒/复活能量仅随已获取好友主页处理")
+            Log.forest("收能量和复活能量均未开启，跳过好友主页扫描")
             return
         }
-        resetRebornScanStateForFriendRanking()
-        var cancelled = false
-        try {
-            collectRankingsCoroutine(
-                "好友排行榜",
-                { AntForestRpcCall.queryFriendsEnergyRanking() },
-                "totalDatas",
-                "普通好友",
-                null
-            )
-        } catch (e: CancellationException) {
-            cancelled = true
-            throw e
-        } finally {
-            if (!cancelled) {
-                finalizeRebornWeeklyStateAfterFriendRanking()
-            }
-        }
+        collectRankingsCoroutine(
+            "好友排行榜",
+            { AntForestRpcCall.queryFriendsEnergyRanking() },
+            "totalDatas",
+            "普通好友",
+            null
+        )
     }
 
     /**
@@ -3483,7 +3425,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
      */
     @Throws(Exception::class)
     private fun processEnergyInternal(obj: JSONObject, flag: String?) {
-        if (errorWait) return
+        if (errorWait || friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return
         val userId = FriendGuard.normalizeUserId(obj.optString("userId"))
         val isPk = "pk" == flag
         val sceneName = if (isPk) "PK好友收能量" else "好友收能量"
@@ -3504,7 +3446,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             return  // 跳过处理
         }
         var userName = obj.optString("displayName", UserMap.getMaskName(userId) ?: userId)
-        if (emptyForestCache.containsKey(userId)) { //本轮已知为空的树林
+        val shouldQueryForProtect = !handledProtectUsers.contains(userId) && canTryRebornProtectNow(userId)
+        if (emptyForestCache.containsKey(userId) && !shouldQueryForProtect) {
             return
         }
 
@@ -3514,34 +3457,26 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         //  Log.forest("  processEnergy 开始处理用户: [" + userName + "], 类型: " + (isPk ? "PK" : "普通"));
         if (isPk) {
             val needCollectEnergy = collectEnergy?.value == true && pkEnergy?.value == true
-            if (!needCollectEnergy) {
-                Log.forest("    PK好友: [$userName$userId], 不满足收取条件，跳过")
-                return
-            }
-            if (processedUsersCache.contains(userId)) {
-                Log.forest("    PK好友: [$userName$userId], 本轮已处理，跳过主页查询")
-                return
-            }
+            val shouldQueryForEnergy = needCollectEnergy && !processedUsersCache.contains(userId)
+            if (!shouldQueryForEnergy && !shouldQueryForProtect) return
             Log.forest("  正在查询PK好友 [$userName$userId] 的主页...")
-            val userHomeObj = collectEnergy(userId, queryFriendHome(userId, "PKContest"), "pk")
-            // 普通好友流程会跳过本轮已收能量的用户，在此复用主页补领礼盒。
-            if (userHomeObj != null &&
-                !jsonCollectMap.contains(userId) &&
-                shouldCollectGiftBoxFromHome(userHomeObj) &&
-                !FriendGuard.shouldSkipFriend(userId, TAG, "PK好友礼盒")
-            ) {
-                collectGiftBox(userHomeObj)
-            }
+            val home = queryFriendHome(userId, "PKContest")
+            val userHomeObj = if (shouldQueryForEnergy) collectEnergy(userId, home, "pk") else home
+            handleFriendExtraBenefits(userId, userHomeObj)
         } else { // 普通好友
             val needCollectEnergy = collectEnergy?.value == true && !jsonCollectMap.contains(userId)
             val energyAlreadyProcessed = processedUsersCache.contains(userId)
             val shouldQueryForEnergy = needCollectEnergy && !energyAlreadyProcessed
-            if (!shouldQueryForEnergy) {
-                //   Log.forest("    普通好友: [$userName$userId], 所有条件不满足，跳过")
-                return
+            if (!shouldQueryForEnergy && !shouldQueryForProtect) return
+            val cachedHome = friendHomeCache.values.firstOrNull {
+                it.optJSONObject("userEnergy")?.optString("userId") == userId ||
+                    it.optJSONObject("userBaseInfo")?.optString("userId") == userId
             }
-            Log.forest("  正在查询好友 [$userName$userId] 的主页...")
-            val userHomeObj = collectEnergy(userId, queryFriendHome(userId, null), "friend")
+            val userHomeObj = if (shouldQueryForEnergy) {
+                collectEnergy(userId, cachedHome ?: queryFriendHome(userId, null), "friend")
+            } else {
+                cachedHome ?: queryFriendHome(userId, null)
+            }
             handleFriendExtraBenefits(userId, userHomeObj)
         }
     }
@@ -3627,7 +3562,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         if ("fuhuo" != wateringBubble.getString("bizType")) {
                             continue
                         }
-                        if (wateringBubble.getJSONObject("extInfo").optInt("restTimes", 0) == 0) {
+                        if (wateringBubble.optJSONObject("extInfo")?.optInt("restTimes", -1) == 0) {
                             markRebornLimitReachedToday()
                             break
                         }
@@ -3637,7 +3572,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         val fullEnergy = wateringBubble.optInt("fullEnergy", 0)
                         val limit = helpFriendCollectListLimit?.value ?: 0
                         if (fullEnergy < limit) continue
-                        rebornScanFoundProtectable.set(true)
                         val joProtect = JSONObject(AntForestRpcCall.protectBubble(safeUserId))
                         val protectResultCode = joProtect.optString("resultCode")
                         val protectResultDesc = joProtect.optString("resultDesc")
@@ -3709,13 +3643,13 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val fullEnergy = wateringBubble.optInt("fullEnergy", 0)
             if (fullEnergy < limit) continue
 
-            rebornScanFoundProtectable.set(true)
             return true
         }
         return false
     }
 
     private fun handleFriendExtraBenefits(userId: String?, userHomeObj: JSONObject?) {
+        if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) return
         val safeUserId = userId ?: return
         val safeUserHomeObj = userHomeObj ?: return
         if (shouldCollectGiftBoxFromHome(safeUserHomeObj)) {
@@ -3734,6 +3668,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         val runnable = Runnable {
             try {
                 val userId = collectEnergyEntity.userId
+                if (userId != UserMap.currentUid && (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true)) return@Runnable
                 // 从 CollectEnergyEntity 中读取是否跳过道具检查的标记
                 val skipPropCheck = collectEnergyEntity.skipPropCheck
                 usePropBeforeCollectEnergy(userId, skipPropCheck)
@@ -3764,9 +3699,16 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         Log.forest("💤 模块休眠时间【${BaseModel.modelSleepTime.value}】停止发送能量收取请求！")
                         return@execute null
                     }
+                    if (userId != UserMap.currentUid && (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true)) return@execute null
                     val startedAt = System.currentTimeMillis()
                     lastCollectEnergyTime = startedAt
                     requestString(rpcEntity, 0, 0)
+                    val response = JSONObject(rpcEntity.responseString.orEmpty().ifBlank { "{}" })
+                    if (response.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                        friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                        TaskExecutionReport.current()?.recordException()
+                        Log.error(TAG, "收取能量受限，停止当前好友/PK/浇水链路: $response")
+                    }
                     startedAt
                 } ?: return@Runnable
                 val spendTime = System.currentTimeMillis() - startTime
@@ -3778,6 +3720,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val jo = JSONObject(responseString.ifBlank { "{}" })
                 val resultCode = jo.optString("resultCode")
                 if (!jo.optBoolean("success") && !"SUCCESS".equals(resultCode, ignoreCase = true)) {
+                    if (jo.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) return@Runnable
                     if ("TARGET_USER_QUIT_FOREST" == resultCode) {
                         Log.forest("[" + getAndCacheUserName(userId) + "]对方未开通蚂蚁森林，取消重试:" + jo.optString("resultDesc"))
                         return@Runnable
@@ -3822,6 +3765,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         return@Runnable
                     }
 
+                    if (retryable == false) {
+                        Log.error(TAG, "收取能量不可重试: $responseString")
+                        return@Runnable
+                    }
                     Log.forest("[" + getAndCacheUserName(userId) + "]" + jo.optString("resultDesc", ""))
                     if (tryCount < tryCountInt!!) {
                         collectEnergyEntity.setNeedRetry()
@@ -4169,6 +4116,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
 
             var waterCount = 1
             label@ while (waterCount <= count) {
+                if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) {
+                    isContinue = false
+                    break
+                }
                 val waterLimitResponse = AntForestRpcCall.queryWaterLimit(safeUserId)
                 if (waterLimitResponse.isBlank()) {
                     Log.error(
@@ -4181,6 +4132,13 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     break
                 }
                 val waterLimitPayload = unwrapResData(JSONObject(waterLimitResponse))
+                if (waterLimitPayload.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                    friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                    TaskExecutionReport.current()?.recordException()
+                    Log.error(TAG, "查询好友浇水额度受限，停止当前好友/PK/浇水链路: $waterLimitPayload")
+                    isContinue = false
+                    break
+                }
                 val waterLimit = waterLimitPayload.optJSONObject("combineHandlerVOMap")
                     ?.optJSONObject("waterLimit")
                 if (!ResChecker.checkRes(TAG, "查询好友浇水额度失败:", waterLimitPayload) ||
@@ -4207,6 +4165,10 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     break
                 }
 
+                if (friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.get() == true) {
+                    isContinue = false
+                    break
+                }
                 val rpcResponse =
                     AntForestRpcCall.transferEnergy(safeUserId, bizNo, energyId, notifyFriend, waterCount)
 
@@ -4222,6 +4184,13 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 }
 
                 val jo = JSONObject(rpcResponse)
+                if (jo.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                    friendOperationRun.get()?.takeIf { it.first === TaskExecutionReport.current() }?.second?.set(true)
+                    TaskExecutionReport.current()?.recordException()
+                    Log.error(TAG, "好友浇水受限，停止当前好友/PK/浇水链路: $jo")
+                    isContinue = false
+                    break
+                }
                 val errorCode = jo.optString("error")
                 if ("1009" == errorCode) {
                     Log.error(
@@ -4774,16 +4743,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 ),
             )
             when {
-                extractForestTaskFailureCode(finishTaskResponse) == "400000040" -> {
-                    val failure = forestTaskActionFailureResult(
-                        finishTaskResponse, "AntForestRpcCall.finishTask", "taskType=$childTaskType sceneCode=$childSceneCode",
-                    )
-                    val result = AntFarmRpcCall.doSceneTask(childTaskType, childSceneCode, failure, childSceneCode, "ANTFOREST") { fallback ->
-                        forestTaskActionFailureResult(fallback, "AntFarmRpcCall.doFarmTask", "taskType=$childTaskType sceneCode=$childSceneCode")
-                    }
-                    Log.error(TAG, "绿色践行子任务完成未确认[$childTaskTitle] rpc=${result.rpc} code=${result.code} msg=${result.message} raw=${result.raw} detail=${result.detail}")
-                    if (result.refreshAfterAction) changed = true
-                }
                 isForestTaskAlreadyHandled(finishTaskResponse) -> {
                     forestTaskTryCount.remove(bizKey)
                     Log.forest("绿色践行子任务已完结: $childTaskTitle")
@@ -5107,14 +5066,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             return emptyForestTaskActionResponse("AntForestRpcCall.finishTask", item, "finishLegacyGameTask")
         }
         val finishTaskResponse = JSONObject(response)
-        if (extractForestTaskFailureCode(finishTaskResponse) == "400000040" && item.sceneCode.isNotBlank()) {
-            val failure = forestTaskActionFailureResult(
-                finishTaskResponse, "AntForestRpcCall.finishTask", forestTaskActionDetail(item, "finishLegacyGameTask"),
-            )
-            return AntFarmRpcCall.doSceneTask(item.type, item.sceneCode, failure, item.sceneCode, "ANTFOREST") { fallback ->
-                forestTaskActionFailureResult(fallback, "AntFarmRpcCall.doFarmTask", forestTaskActionDetail(item, "complete"))
-            }
-        }
         return if (ResChecker.checkRes(TAG, "完成游戏任务失败:", finishTaskResponse)) {
             val awardSuffix = if (awardCount > 0) "，奖励数量# $awardCount" else ""
             Log.forest("游戏任务完成 🎮️[${item.title}]$awardSuffix")
@@ -5144,14 +5095,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             return emptyForestTaskActionResponse("AntForestRpcCall.finishTask", item, "finishTask")
         }
         val finishTaskResponse = JSONObject(response)
-        if (extractForestTaskFailureCode(finishTaskResponse) == "400000040" && item.sceneCode.isNotBlank()) {
-            val failure = forestTaskActionFailureResult(
-                finishTaskResponse, "AntForestRpcCall.finishTask", forestTaskActionDetail(item, "finishTask"),
-            )
-            return AntFarmRpcCall.doSceneTask(item.type, item.sceneCode, failure, item.sceneCode, "ANTFOREST") { fallback ->
-                forestTaskActionFailureResult(fallback, "AntFarmRpcCall.doFarmTask", forestTaskActionDetail(item, "complete"))
-            }
-        }
         return when {
             isForestTaskAlreadyHandled(finishTaskResponse) -> TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.TERMINAL_DONE,
@@ -5301,14 +5244,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             return emptyForestTaskActionResponse("AntForestRpcCall.finishTask", item, "oneClickWateringFinishTask")
         }
         val finishTaskResponse = JSONObject(response)
-        if (extractForestTaskFailureCode(finishTaskResponse) == "400000040" && item.sceneCode.isNotBlank()) {
-            val failure = forestTaskActionFailureResult(
-                finishTaskResponse, "AntForestRpcCall.finishTask", forestTaskActionDetail(item, "oneClickWateringFinishTask"),
-            )
-            return AntFarmRpcCall.doSceneTask(item.type, item.sceneCode, failure, item.sceneCode, "ANTFOREST") { fallback ->
-                forestTaskActionFailureResult(fallback, "AntFarmRpcCall.doFarmTask", forestTaskActionDetail(item, "complete"))
-            }
-        }
         return when {
             isForestTaskAlreadyHandled(finishTaskResponse) -> TaskFlowActionResult.failure(
                 failureType = TaskRpcFailureType.TERMINAL_DONE,
@@ -5771,6 +5706,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                         }
                     }
                     hasForestTaskChildren(item) -> TaskFlowPhase.BUSINESS_ACTION
+                    item.raw?.optJSONObject("taskBaseInfo")?.optString("taskProdPlayType") == "OTHER" &&
+                        item.raw?.optJSONObject("bizInfo")?.opt("autoCompleteTask") == false -> TaskFlowPhase.BUSINESS_ACTION
                     else -> TaskFlowPhase.READY_TO_COMPLETE
                 }
 
@@ -6034,22 +5971,22 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     }
                     if (pending.isEmpty()) break
                     val result = closeEnergyRainGameCenterDeliveryTasks(request, pending) ?: break
-                    if (gameCenterDriveResult == null ||
-                        result.status == EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE ||
-                        result.status == EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED ||
-                        result.status == EnergyRainCoroutine.EnergyRainGameDriveStatus.RETRYABLE_FAILED ||
-                        (gameCenterDriveResult.status !in setOf(
+                    if (result.status in setOf(
                             EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE,
                             EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED,
                             EnergyRainCoroutine.EnergyRainGameDriveStatus.RETRYABLE_FAILED,
-                        ) && result.status == EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED)
+                            EnergyRainCoroutine.EnergyRainGameDriveStatus.STOPPED,
+                        )
+                    ) return result
+                    if (gameCenterDriveResult == null ||
+                        result.status == EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED
                     ) gameCenterDriveResult = result
                     delay(425)
                 }
             } catch (e: Exception) {
                 if (e is CancellationException || e is InterruptedException) throw e
-                Log.printStackTrace(TAG, "能量雨游戏中心动作异常，继续普通驱动", e)
-                gameCenterDriveResult = EnergyRainCoroutine.EnergyRainGameDriveResult(
+                Log.printStackTrace(TAG, "能量雨游戏中心动作异常，停止对应机会任务及关联驱动", e)
+                return EnergyRainCoroutine.EnergyRainGameDriveResult(
                     EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE,
                     "游戏中心执行异常: ${e.message.orEmpty()}",
                 )
@@ -6152,7 +6089,7 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             handleException("closeEnergyRainGameDriveTask", t)
             EnergyRainCoroutine.EnergyRainGameDriveResult(
                 EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE,
-                "普通森林驱动任务闭环异常: ${t.message.orEmpty()}"
+                "森林任务执行异常: ${t.message.orEmpty()}"
             )
         }
     }
@@ -6345,11 +6282,21 @@ class AntForest : ModelTask(), EnergyCollectCallback {
         var progressed = false
         var failure: EnergyRainCoroutine.EnergyRainGameDriveStatus? = null
         for (task in deliveryTasks) {
+            if (task.taskType in TaskBlacklist.getBlacklist(forestTaskBlacklistModule)) {
+                return EnergyRainCoroutine.EnergyRainGameDriveResult(
+                    EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED,
+                    "关联驱动任务当日已失败: ${task.taskType}",
+                )
+            }
             if (task.status in FOREST_LEYUAN_REWARD_READY_STATUSES) {
                 val awardStatus = receiveEnergyRainGameCenterDeliveryAward(task)
-                if (awardStatus == EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED) progressed = true
-                else failure = awardStatus
-                continue
+                if (awardStatus == EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED) {
+                    progressed = true
+                    continue
+                }
+                failure = awardStatus
+                TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                break
             }
             if (TaskBlacklist.isTaskInBlacklist(forestTaskBlacklistModule, task.taskType)) continue
             Log.forest("能量雨任务[${request.gameTaskTitle}]执行[${task.sourceName}][${task.sceneCode}/${task.taskType}] status=${task.status}")
@@ -6368,7 +6315,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                             TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE -> EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED
                             else -> EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
                         }
-                        continue
+                        TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                        break
                     }
                 }
                 GameCenterPlayRpcCall.TaskAction.LEGACY_EXTERNAL_REPORT -> {
@@ -6376,7 +6324,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     if (reporter == null) {
                         Log.error(TAG, "能量雨任务缺少固定动作[${task.sceneCode}/${task.taskType}]")
                         failure = EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
-                        continue
+                        TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                        break
                     }
                     val report = NonDurationGameTask.advance(
                         reporter, *task.rawTasks.toTypedArray(), channel = GameTask.Forest_slxcc.channel,
@@ -6385,9 +6334,19 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     if (report.stopCurrentRound) return EnergyRainCoroutine.EnergyRainGameDriveResult(
                         EnergyRainCoroutine.EnergyRainGameDriveStatus.STOPPED, report.message,
                     )
-                    if (report.deferredReason !in setOf(DeferredReason.STATE_CONFIRMATION, DeferredReason.NO_PROGRESS_COOLDOWN)) {
-                        failure = EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
-                        continue
+                    if (!report.success && report.deferredReason != DeferredReason.STATE_CONFIRMATION &&
+                        report.code != "GAME_ACTION_CONTRACT_MISSING" &&
+                        report.deferredReason != DeferredReason.PREREQUISITE_PENDING
+                    ) {
+                        Log.error(TAG, "能量雨游戏上报失败[${task.sceneCode}/${task.taskType}] rpc=${report.rpc} code=${report.code} msg=${report.message} raw=${report.raw}")
+                        failure = when (report.failureType) {
+                            TaskRpcFailureType.RETRYABLE_RPC -> EnergyRainCoroutine.EnergyRainGameDriveStatus.RETRYABLE_FAILED
+                            TaskRpcFailureType.BUSINESS_LIMIT, TaskRpcFailureType.NON_RETRYABLE_INVALID,
+                            TaskRpcFailureType.UNSUPPORTED_NO_CLOSURE -> EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED
+                            else -> EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
+                        }
+                        TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                        break
                     }
                 }
                 else -> Unit // 保留已有 IEP 完成动作，不以缺少合同或映射替代业务执行。
@@ -6396,7 +6355,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             if (finishText.isBlank()) {
                 Log.error(TAG, "能量雨 finishTaskopengreen 返回空[${task.sceneCode}/${task.taskType}]")
                 failure = EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
-                continue
+                TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                break
             }
             val response = JSONObject(finishText)
             val code = extractForestTaskFailureCode(response)
@@ -6405,6 +6365,8 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                 val awardStatus = receiveEnergyRainGameCenterDeliveryAward(task)
                 if (awardStatus != EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED) {
                     failure = awardStatus
+                    TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                    break
                 }
             } else {
                 Log.error(TAG, "能量雨 finishTaskopengreen 失败[${task.sceneCode}/${task.taskType}] raw=$response")
@@ -6414,12 +6376,15 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     "400000040", "CAMP_TRIGGER_ERROR" -> EnergyRainCoroutine.EnergyRainGameDriveStatus.NON_RETRYABLE_FAILED
                     else -> EnergyRainCoroutine.EnergyRainGameDriveStatus.UNKNOWN_FAILURE
                 }
+                TaskBlacklist.addToBlacklist(forestTaskBlacklistModule, task.taskType, task.title)
+                break
             }
         }
         return EnergyRainCoroutine.EnergyRainGameDriveResult(
             failure ?: if (progressed) EnergyRainCoroutine.EnergyRainGameDriveStatus.PROGRESSED
                 else EnergyRainCoroutine.EnergyRainGameDriveStatus.NO_PROGRESS,
-            "游戏中心已执行相关候选，回查原任务与机会",
+            if (failure == null) "游戏中心已执行相关候选，回查原任务与机会"
+                else "游戏中心关联驱动失败，停止对应机会任务及后续提交",
         )
     }
 
@@ -8627,11 +8592,15 @@ class AntForest : ModelTask(), EnergyCollectCallback {
     private fun forestGameCenterDecision(
         candidate: ForestGameCenterProgressCandidate,
     ): GameCenterPlayRpcCall.TaskActionDecision {
+        val descriptor = GameCenterPlayRpcCall.describeTask(candidate.rawTask, candidate.rawBenefit, candidate.rawGame)
         val decision =
             GameCenterPlayRpcCall.resolveTaskAction(
                 candidate.rawTask,
                 candidate.rawBenefit,
                 candidate.rawGame,
+                clickBeforeDuration = candidate.sourceName == "queryOptionalPlay",
+                directFinishSupported = candidate.sourceName == "queryOptionalPlay" &&
+                    descriptor.objects.any { it.optString("actionType") in setOf("VIEW", "COUNT_DOWN") },
             )
         return if (candidate.rawTask?.optString("sceneCode") == "ANTFOREST_ENERGY_RAIN_TASK" ||
             candidate.taskType == "GAME_DONE_SLJYD") {
@@ -8718,15 +8687,21 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     )
                 }
 
+                GameCenterPlayRpcCall.TaskAction.DIRECT_FINISH,
+                GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION,
                 GameCenterPlayRpcCall.TaskAction.DURATION_ONLY -> run {
-                    val acknowledgement = GameCenterPlayRpcCall.submitForAck(requireNotNull(decision.contract))
-                    if (!acknowledgement.accepted) {
-                        Log.error(TAG, "森林乐园时长上报失败 raw=${acknowledgement.raw}")
-                        return@run TaskFlowActionResult.failure(
-                            acknowledgement.failureType, message = "森林乐园时长上报失败",
-                            raw = acknowledgement.raw, stopCurrentRound = ApplicationHookConstants.isOffline(),
+                    if (decision.action == GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION) {
+                        val entered = GameCenterPlayRpcCall.enterGame(requireNotNull(decision.contract).gameAppId)
+                        if (!entered.accepted) return@run TaskFlowActionResult.failure(
+                            entered.failureType, message = "森林乐园进入游戏失败", raw = entered.raw,
                             continueCurrentRoundOnFailure = true,
                         )
+                    }
+                    if (decision.action != GameCenterPlayRpcCall.TaskAction.DIRECT_FINISH) {
+                        val duration = GameCenterPlayRpcCall.advanceDuration(
+                            "forestLeyuanDuration:${candidate.key}", requireNotNull(decision.contract),
+                        )
+                        if (!duration.success || duration.deferredReason != null) return@run duration
                     }
                     if (candidate.sourceName != "queryOptionalPlay" || sceneCode.isBlank()) {
                         return@run TaskFlowActionResult.defer(DeferredReason.STATE_CONFIRMATION, refreshAfterAction = true)
@@ -8754,8 +8729,6 @@ class AntForest : ModelTask(), EnergyCollectCallback {
                     }
                 }
 
-                GameCenterPlayRpcCall.TaskAction.DIRECT_FINISH,
-                GameCenterPlayRpcCall.TaskAction.CLICK_THEN_DURATION,
                 GameCenterPlayRpcCall.TaskAction.OWNER_BUSINESS,
                 GameCenterPlayRpcCall.TaskAction.DEFERRED -> TaskFlowActionResult.defer(DeferredReason.PREREQUISITE_PENDING, decision.reason)
             }
@@ -9258,6 +9231,12 @@ class AntForest : ModelTask(), EnergyCollectCallback {
             val fromTag = task.fromTag
             val targetBubbleId = task.bubbleId
             Log.forest("蹲点收取开始：用户[${userName}] userId[${userId}] targetBubbleId[$targetBubbleId] fromTag[${fromTag}]")
+            if (userHomeObj.optString("resultDesc").contains("暂时无法使用蚂蚁森林")) {
+                return CollectResult(
+                    success = false, userName = userName, message = userHomeObj.optString("resultDesc"),
+                    waitingOutcome = WaitingCollectOutcome.HARD_FAIL,
+                )
+            }
             if (!ResChecker.checkRes(TAG, "蹲点用户主页查询失败:", userHomeObj)) {
                 return CollectResult(
                     success = false,
