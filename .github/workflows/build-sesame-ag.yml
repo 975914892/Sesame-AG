@@ -470,16 +470,3 @@ jobs:
           echo "## ⚠️ 邮件通知未发出（构建本身已成功）" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "SMTP 登录失败，请检查 \`secrets.EMAIL_PASSWORD\`（QQ邮箱 SMTP 授权码）是否失效，或是否触发发送频率限制。" >> $GITHUB_STEP_SUMMARY
-
-  # 任务4：构建失败摘要补充
-  notify-failure:
-    runs-on: ubuntu-latest
-    needs: [ sync-upstream, build-and-sign ]
-    if: ${{ failure() }}
-    steps:
-      - name: 输出失败提示
-        run: |
-          echo "## ❌ 构建执行失败" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "请点击左侧失败的任务步骤，查看红色报错的详细日志信息。" >> $GITHUB_STEP_SUMMARY
-          echo "若为网络/临时环境问题，可点击右上角「Re-run all jobs」重试。" >> $GITHUB_STEP_SUMMARY
