@@ -6,7 +6,7 @@ on:
     branches: [ main, master, dev ]
   workflow_dispatch:
   schedule:
-    - cron: '0 20 * * *' # 每天UTC 20:00（北京次日4:00）触发，构建前对齐到北京8:00+随机0-120分钟窗口
+    - cron: '0 22 * * *' # 每天UTC 20:00（北京次日4:00）触发，构建前对齐到北京8:00+随机0-120分钟窗口
 
 env:
   CI: "true"
@@ -134,15 +134,18 @@ jobs:
           NOW=$(date -u +%s)
           BJ_DATE=$(TZ=Asia/Shanghai date -d "@$NOW" +%Y-%m-%d)
           TARGET_BASE=$(date -u -d "$BJ_DATE 00:00:00" +%s)   # 北京当天8:00 == UTC 00:00
-          RAND_OFFSET=$((RANDOM % 7200))                        # 随机0~120分钟
+          RAND_OFFSET=$((RANDOM % 5400))                        # 随机0~90分钟
           TARGET=$((TARGET_BASE + RAND_OFFSET))
           WAIT=$((TARGET - NOW))
+          MAX_WAIT=3600                                          # 最多等 60 分钟，避免长时间空转消耗 Actions 额度
           echo "触发时间(北京): $(TZ=Asia/Shanghai date -d "@$NOW" '+%F %H:%M:%S')，随机偏移: ${RAND_OFFSET}s"
-          if [ "$WAIT" -gt 0 ] && [ "$WAIT" -lt 25200 ]; then
+          if [ "$WAIT" -gt 0 ] && [ "$WAIT" -le "$MAX_WAIT" ]; then
             echo "⏳ 等待 ${WAIT} 秒（约 $((WAIT/60)) 分钟），构建开始于北京 $(TZ=Asia/Shanghai date -d "@$TARGET" '+%F %H:%M:%S')"
             sleep "$WAIT"
+          elif [ "$WAIT" -gt "$MAX_WAIT" ]; then
+            echo "⏭ 距离开窗还有 $((WAIT/60)) 分钟，超过 ${MAX_WAIT}s 上限，立即构建以避免空转耗尽额度（北京 $(TZ=Asia/Shanghai date '+%F %H:%M:%S')）"
           else
-            echo "⏭ 已过目标窗口或等待超7小时，立即构建（北京 $(TZ=Asia/Shanghai date '+%F %H:%M:%S')）"
+            echo "⏭ 已在或已过构建窗口，立即构建（北京 $(TZ=Asia/Shanghai date '+%F %H:%M:%S')）"
           fi
 
       - name: 安装JDK环境
