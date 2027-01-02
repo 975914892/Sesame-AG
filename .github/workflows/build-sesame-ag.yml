@@ -6,7 +6,7 @@ on:
     branches: [ main, master, dev ]
   workflow_dispatch:
   schedule:
-    - cron: '0 22 * * *' # 每天UTC 20:00（北京次日4:00）触发，构建前对齐到北京8:00+随机0-120分钟窗口
+    - cron: '0 21 * * *' # 每天UTC 20:00（北京次日4:00）触发，构建前对齐到北京8:00+随机0-120分钟窗口
 
 env:
   CI: "true"
